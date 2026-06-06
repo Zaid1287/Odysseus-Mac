@@ -9,7 +9,7 @@ This repo wraps the Odysseus web app into a portable `.app` bundle that opens in
 **Apple Silicon (M-series) only.** This build targets `arm64` exclusively.
 
 - macOS 12.0 or later
-- M1, M2, M3, or M4 Mac
+- M-Series Macs
 
 ## Download
 
