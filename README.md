@@ -9,7 +9,7 @@ This repo wraps the Odysseus web app into a portable `.app` bundle that opens in
 **Apple Silicon (M-series) only.** This build targets `arm64` exclusively.
 
 - macOS 12.0 or later
-- M-Series Macs
+- M1, M2, M3, or M4 Mac
 
 ## Download
 
@@ -50,6 +50,31 @@ git clone https://github.com/pewdiepie-archdaemon/odysseus ../odysseus
 ```
 
 Output: `dist/Odysseus-1.0.1-macOS-arm64.dmg`
+
+All third-party inputs are pinned: the standalone Python runtime is verified
+against a SHA-256 checksum, and SearXNG is checked out at a fixed commit
+(`SEARXNG_COMMIT` in `build.sh`). To update SearXNG, bump that SHA.
+
+### Signing and notarization (release builds)
+
+By default the app is unsigned and users must right-click → Open once.
+For public distribution, sign with a Developer ID and notarize:
+
+```bash
+CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" ./build.sh
+
+# Notarize the DMG (requires an App Store Connect API key or app-specific password)
+xcrun notarytool submit dist/Odysseus-*-macOS-arm64.dmg \
+  --keychain-profile "notary" --wait
+xcrun stapler staple dist/Odysseus-*-macOS-arm64.dmg
+```
+
+Signing uses `assets/entitlements.plist` (hardened runtime with the
+exceptions CPython/PyInstaller need). Verify with:
+
+```bash
+spctl --assess --type open --context context:primary-signature dist/Odysseus-*.dmg
+```
 
 ### What the build does
 

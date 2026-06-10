@@ -16,6 +16,7 @@ set -uo pipefail
 
 ODYSSEUS_PORT="__ODYSSEUS_PORT__"
 SEARXNG_PORT="__SEARXNG_PORT__"
+APP_NAME="__APP_NAME__"
 
 # ── Path resolution ────────────────────────────────────────────────────────────
 MACOS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -111,7 +112,7 @@ fi
 # ── First-launch bootstrap ────────────────────────────────────────────────────
 FIRST_LAUNCH_FLAG="$DATA_DIR/.bootstrapped"
 if [[ ! -f "$FIRST_LAUNCH_FLAG" ]]; then
-  notify "Setting up Odysseus for the first time…"
+  notify "Setting up Odysseus for the first time..."
   BOOTSTRAP_EXIT=0
   BOOTSTRAP_OUT=$(
     ODYSSEUS_DATA_DIR="$DATA_DIR" \
@@ -182,7 +183,7 @@ ODYSSEUS_MODE="server" \
 ODYSSEUS_PID=$!
 log "Odysseus server PID: $ODYSSEUS_PID"
 
-notify "Starting Odysseusâ¦"
+notify "Starting Odysseus..."
 
 # ── Wait for server to accept connections (max 3 min) ────────────────────────
 READY=0
@@ -208,15 +209,46 @@ if ! kill -0 "$SEARXNG_PID" 2>/dev/null; then
   notify "Warning: SearXNG failed to start. Web search may be unavailable."
 fi
 
-# ── Start GUI (ODYSSEUS_MODE=gui — PyWebView only, no app import) ────────────
+# ── Start GUI via nested Odysseus.app PyInstaller BUNDLE ─────────────────────
+# The inner bundle is Odysseus.app (inside Resources/) — macOS Dock uses the
+# folder name, so it must NOT be Odysseus.app (GUI).
+GUI_APP="$RES/Odysseus.app"
+[[ -d "$GUI_APP" ]] || die_gui "App bundle corrupted.\nMissing: $GUI_APP"
+
+# Write env file — BUNDLE reads this in _run_gui() via _load_env_file()
+# (LSEnvironment only sets ODYSSEUS_MODE; other vars come from here)
+GUI_ENV="$DATA_DIR/.gui.env"
+cat > "$GUI_ENV" <<GUIENV
+ODYSSEUS_DATA="$DATA_DIR"
+APP_PORT="$ODYSSEUS_PORT"
+ODYSSEUS_APP_NAME="$APP_NAME"
+GUIENV
+chmod 600 "$GUI_ENV"
+
 log "Starting Odysseus GUI..."
 rm -f "$DATA_DIR/logs/.gui.pid" 2>/dev/null || true
+
+# Launch GUI binary directly with ODYSSEUS_MODE=gui set explicitly.
+# Do NOT use "open -a" — it does not reliably pass LSEnvironment, causing
+# the GUI binary to default to server mode and crash (No module 'uvicorn').
+# Auto-detect binary name (Odysseus or OdysseusGUI depending on build).
+GUI_BIN="$GUI_APP/Contents/MacOS/Odysseus"
+[[ -x "$GUI_BIN" ]] || die_gui "GUI binary missing at $GUI_BIN"
+
 ODYSSEUS_DATA="$DATA_DIR" \
 APP_PORT="$ODYSSEUS_PORT" \
+ODYSSEUS_APP_NAME="$APP_NAME" \
 ODYSSEUS_MODE="gui" \
-"$ODYSSEUS_BIN" \
+"$GUI_BIN" \
   >> "$LOG_DIR/odysseus-gui.log" 2>&1 &
 GUI_PID=$!
+
+# Give it 2 seconds to confirm it started
+sleep 2
+if ! kill -0 "$GUI_PID" 2>/dev/null; then
+  tail -5 "$LOG_DIR/odysseus-gui.log" >> "$LOG_DIR/launcher.log" 2>/dev/null || true
+  die_gui "Odysseus window failed to open.\nCheck: $LOG_DIR/odysseus-gui.log"
+fi
 log "Odysseus GUI PID: $GUI_PID"
 
 # ── Startup monitor (30s) ─────────────────────────────────────────────────────
@@ -224,7 +256,8 @@ for i in $(seq 1 30); do
   if ! kill -0 "$ODYSSEUS_PID" 2>/dev/null; then
     die_gui "Odysseus server crashed.\nCheck: $LOG_DIR/odysseus.log"
   fi
-  if ! kill -0 "$GUI_PID" 2>/dev/null; then
+  if [[ -n "$GUI_PID" ]] && ! kill -0 "$GUI_PID" 2>/dev/null; then
+    tail -5 "$LOG_DIR/odysseus-gui.log" >> "$LOG_DIR/launcher.log" 2>/dev/null || true
     die_gui "Odysseus window failed to open.\nCheck: $LOG_DIR/odysseus-gui.log"
   fi
   sleep 1
