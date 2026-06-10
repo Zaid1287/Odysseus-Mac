@@ -4,9 +4,8 @@ Two modes (set via ODYSSEUS_MODE env var):
   server — headless uvicorn only (no PyWebView import)
   gui    — single PyWebView window only (no app/uvicorn import)
 
-The launcher starts server first, waits for port 7860, then starts gui.
-This prevents multiprocessing re-execs (from app startup / ML libs) from
-opening duplicate GUI windows — they re-exec into server mode only.
+The launcher starts server first (via raw binary), waits for port 7860,
+then starts gui via OdysseusGUI.app mini-bundle (correct Dock icon/name).
 """
 
 import os
@@ -14,7 +13,7 @@ import sys
 import pathlib
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# SECTION 1: Env + paths (safe in all modes — no heavy imports)
+# SECTION 1: Env + paths — safe in all modes, no heavy imports
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def _load_env_file(path: str) -> None:
@@ -38,6 +37,14 @@ _data_dir = os.environ.get(
 )
 
 _load_env_file(os.path.join(_data_dir, ".env"))
+
+# Add Homebrew to PATH so bundled app can find tmux, llama-server, etc.
+# The frozen app inherits a minimal PATH that excludes /opt/homebrew/bin.
+_brew_paths = ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"]
+_current_path = os.environ.get("PATH", "")
+_extra = ":".join(p for p in _brew_paths if p not in _current_path)
+if _extra:
+    os.environ["PATH"] = _extra + ":" + _current_path
 
 os.environ["DATABASE_URL"]          = f"sqlite:///{_data_dir}/app.db"
 os.environ.setdefault("ODYSSEUS_DATA",     _data_dir)
@@ -79,7 +86,7 @@ _mode = os.environ.get("ODYSSEUS_MODE", "server").strip().lower()
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def _is_pyinstaller_child() -> bool:
-    """True when this process is a multiprocessing/PyInstaller re-exec child."""
+    """True when this is a multiprocessing/PyInstaller re-exec child."""
     import multiprocessing as _mp
     if _mp.parent_process() is not None:
         return True
@@ -123,7 +130,7 @@ def _run_server() -> None:
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def _acquire_gui_singleton() -> None:
-    """Atomic O_EXCL lock — not flock (flock is inherited by forked children)."""
+    """Atomic O_EXCL lock — not flock (flock inherited by forked children)."""
     os.makedirs(os.path.join(_data_dir, "logs"), exist_ok=True)
     pid_file = os.path.join(_data_dir, "logs", ".gui.pid")
 
@@ -132,13 +139,13 @@ def _acquire_gui_singleton() -> None:
             fd = os.open(pid_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             os.write(fd, str(os.getpid()).encode())
             os.close(fd)
-            return  # acquired
+            return
         except FileExistsError:
             try:
                 with open(pid_file) as f:
                     old_pid = int(f.read().strip())
-                os.kill(old_pid, 0)  # raises if process is dead
-                sys.exit(0)          # GUI already running
+                os.kill(old_pid, 0)
+                sys.exit(0)  # already running
             except (ProcessLookupError, ValueError, PermissionError):
                 try:
                     os.remove(pid_file)
@@ -153,11 +160,24 @@ def _run_gui() -> None:
     import socket
     import webview
 
+    # Load launcher-written .gui.env so ODYSSEUS_DATA, APP_PORT, APP_NAME
+    # are available even when launched via PyInstaller BUNDLE (LSEnvironment
+    # only sets ODYSSEUS_MODE; other vars come from this file).
+    _gui_env = os.path.join(
+        os.path.expanduser("~"), "Library", "Application Support",
+        "Odysseus", ".gui.env"
+    )
+    _load_env_file(_gui_env)
+
+    # Re-read port/host after env load (may have been updated by .gui.env)
+    global port, host
+    port = int(os.environ.get("APP_PORT", os.environ.get("ODYSSEUS_PORT", "7860")))
+    host = os.environ.get("APP_BIND", os.environ.get("ODYSSEUS_HOST", "127.0.0.1"))
+
     _acquire_gui_singleton()
 
     url = f"http://{host}:{port}"
 
-    # Launcher already waited, but be safe
     for _ in range(180):
         try:
             with socket.create_connection((host, port), timeout=1):
@@ -173,18 +193,26 @@ def _run_gui() -> None:
             "</body></html>"
         )
 
+    # Set process name so Dock shows "Odysseus" not "OdysseusGUI"
+    app_title = os.environ.get("ODYSSEUS_APP_NAME", "Odysseus")
     try:
-        from AppKit import NSApp
-        from Foundation import NSBundle
+        from AppKit import NSApplication, NSBundle
+        from Foundation import NSProcessInfo
+        # Set the process name shown in Dock + menu bar
+        NSProcessInfo.processInfo().setValue_forKey_(app_title, "processName")
+        # Also patch the bundle display name
         info = NSBundle.mainBundle().infoDictionary()
-        info["CFBundleName"] = "Odysseus"
-        info["CFBundleDisplayName"] = "Odysseus"
-        NSApp.setActivationPolicy_(0)
+        info["CFBundleName"] = app_title
+        info["CFBundleDisplayName"] = app_title
+        # Ensure app appears in Dock (not as background agent)
+        app = NSApplication.sharedApplication()
+        app.setActivationPolicy_(0)  # NSApplicationActivationPolicyRegular
+        app.activateIgnoringOtherApps_(True)
     except Exception:
         pass
 
     window = webview.create_window(
-        title="Odysseus",
+        title=app_title,
         url=url,
         width=1280,
         height=820,

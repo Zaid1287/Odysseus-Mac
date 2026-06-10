@@ -31,6 +31,9 @@ APP="$DIST_DIR/Odysseus.app"
 RES="$APP/Contents/Resources"
 
 APP_VERSION="1.0.1"
+APP_NAME="Odysseus"           # Dock + menu bar display name
+APP_ICON_BASENAME="odysseus"  # → Contents/Resources/odysseus.icns
+INNER_GUI_BUNDLE_NAME="Odysseus.app"  # nested GUI bundle — Dock uses this folder name
 ODYSSEUS_PORT="7860"
 SEARXNG_PORT="8080"
 
@@ -39,10 +42,12 @@ PBS_VERSION="20250708"
 PBS_PYTHON_VERSION="3.11.13"
 PBS_FILENAME="cpython-${PBS_PYTHON_VERSION}+${PBS_VERSION}-aarch64-apple-darwin-install_only.tar.gz"
 PBS_URL="https://github.com/astral-sh/python-build-standalone/releases/download/${PBS_VERSION}/${PBS_FILENAME}"
+# From the release's SHA256SUMS file
+PBS_SHA256="baec549f2f9367993731d15f9bbed81394c381f8d66bacdee7d448e3a8adaa3b"
 
 # SearXNG — pinned commit for reproducible builds (P1-8)
 SEARXNG_REPO="https://github.com/searxng/searxng.git"
-SEARXNG_COMMIT="origin/master"   # pin to a specific SHA after first working build
+SEARXNG_COMMIT="86903a2c666da974462264060fdd80d1f09dd2ee"
 
 # Pinned tool versions (P1-8)
 PYINSTALLER_VERSION="6.14.1"
@@ -101,6 +106,11 @@ if [[ ! -d "$PBS_DIR/bin" ]]; then
     log "  Downloading $PBS_FILENAME (~60 MB)..."
     curl -L --progress-bar -o "$PBS_TARBALL" "$PBS_URL"
   fi
+  if ! echo "$PBS_SHA256  $PBS_TARBALL" | shasum -a 256 -c - >/dev/null 2>&1; then
+    rm -f "$PBS_TARBALL"
+    die "Checksum mismatch for $PBS_FILENAME — download corrupted or tampered. Tarball deleted; re-run to retry."
+  fi
+  ok "Checksum verified"
   mkdir -p "$PBS_DIR"
   tar -xzf "$PBS_TARBALL" -C "$PBS_DIR" --strip-components=1
 fi
@@ -114,9 +124,16 @@ SEARXNG_SRC="$BUILD_DIR/searxng_src"
 SEARXNG_VENV="$BUILD_DIR/searxng_venv"
 
 if [[ ! -d "$SEARXNG_SRC/.git" ]]; then
-  log "  Cloning SearXNG..."
-  git clone --depth=1 "$SEARXNG_REPO" "$SEARXNG_SRC"
+  log "  Cloning SearXNG @ ${SEARXNG_COMMIT:0:12}..."
+  git init -q "$SEARXNG_SRC"
+  git -C "$SEARXNG_SRC" remote add origin "$SEARXNG_REPO"
 fi
+if [[ "$(git -C "$SEARXNG_SRC" rev-parse HEAD 2>/dev/null)" != "$SEARXNG_COMMIT" ]]; then
+  git -C "$SEARXNG_SRC" fetch -q --depth=1 origin "$SEARXNG_COMMIT" \
+    || die "Could not fetch SearXNG commit $SEARXNG_COMMIT"
+  git -C "$SEARXNG_SRC" checkout -q "$SEARXNG_COMMIT"
+fi
+ok "SearXNG at $(git -C "$SEARXNG_SRC" rev-parse --short HEAD)"
 
 if [[ ! -d "$SEARXNG_VENV" ]]; then
   "$PBS_PYTHON" -m venv "$SEARXNG_VENV"
@@ -151,6 +168,56 @@ FROZEN_APP="$BUILD_DIR/pyinstaller_dist/odysseus_app"
 [[ -d "$FROZEN_APP" ]] || die "PyInstaller did not produce odysseus_app"
 ok "PyInstaller frozen app at $FROZEN_APP"
 
+# ─── Step 4a: Generate icon early (odysseus_gui.spec needs build/odysseus.icns) ──
+log "Step 4a/7 — Generating app icon..."
+ICON_SRC=""
+[[ -f "$SCRIPT_DIR/assets/icon.png" ]]                         && ICON_SRC="$SCRIPT_DIR/assets/icon.png"
+[[ -z "$ICON_SRC" && -f "$REPO_DIR/docs/odysseus_icon.png" ]] && ICON_SRC="$REPO_DIR/docs/odysseus_icon.png"
+[[ -z "$ICON_SRC" && -f "$REPO_DIR/docs/odysseus.jpg" ]]      && ICON_SRC="$REPO_DIR/docs/odysseus.jpg"
+[[ -n "$ICON_SRC" ]] || die "No icon source found — add assets/icon.png (1024x1024 PNG)"
+
+TMPICON_EARLY="$(mktemp -d)"
+ICONSET_EARLY="$TMPICON_EARLY/odysseus.iconset"
+mkdir -p "$ICONSET_EARLY"
+sips -s format png "$ICON_SRC" --out "$TMPICON_EARLY/base.png" >/dev/null 2>&1   || cp "$ICON_SRC" "$TMPICON_EARLY/base.png"
+for size in 16 32 64 128 256 512; do
+  sips -z $size $size "$TMPICON_EARLY/base.png"     --out "$ICONSET_EARLY/icon_${size}x${size}.png" >/dev/null 2>&1
+  double=$((size * 2))
+  sips -z $double $double "$TMPICON_EARLY/base.png"     --out "$ICONSET_EARLY/icon_${size}x${size}@2x.png" >/dev/null 2>&1
+done
+iconutil -c icns "$ICONSET_EARLY" -o "$BUILD_DIR/odysseus.icns" >/dev/null 2>&1   || die "iconutil failed generating icon"
+rm -rf "$TMPICON_EARLY"
+[[ -f "$BUILD_DIR/odysseus.icns" ]] || die "Icon build failed — $BUILD_DIR/odysseus.icns missing"
+ok "Icon ready at $BUILD_DIR/odysseus.icns"
+
+# ─── Step 4b: Build GUI PyInstaller BUNDLE ────────────────────────────────────
+log "Step 4b/7 — Building GUI .app bundle (Odysseus.app)..."
+[[ -f "$SCRIPT_DIR/odysseus_gui.spec" ]] || die "odysseus_gui.spec not found"
+
+export ODYSSEUS_APP_NAME="$APP_NAME"
+export ODYSSEUS_APP_VERSION="$APP_VERSION"
+
+"$ODYSSEUS_VENV/bin/pyinstaller" \
+  "$SCRIPT_DIR/odysseus_gui.spec" \
+  --distpath "$BUILD_DIR/pyinstaller_gui_dist" \
+  --workpath "$BUILD_DIR/pyinstaller_gui_work" \
+  --noconfirm
+
+GUI_BUNDLE="$BUILD_DIR/pyinstaller_gui_dist/${INNER_GUI_BUNDLE_NAME}"
+[[ -d "$GUI_BUNDLE" ]] || die "PyInstaller did not produce OdysseusGUI.app"
+
+# Verify it is a Mach-O binary — binary name is Odysseus (renamed from OdysseusGUI)
+GUI_BIN="$GUI_BUNDLE/Contents/MacOS/Odysseus"
+[[ -f "$GUI_BIN" ]] || GUI_BIN="$GUI_BUNDLE/Contents/MacOS/OdysseusGUI"  # fallback
+[[ -f "$GUI_BIN" ]] || die "GUI binary not found in $GUI_BUNDLE/Contents/MacOS/"
+file "$GUI_BIN" | grep -q "Mach-O" || die "GUI binary is not a Mach-O — PyInstaller BUNDLE failed"
+
+# Copy our custom icon into the GUI bundle (overrides PyInstaller default icon-windowed.icns)
+cp "$BUILD_DIR/odysseus.icns" "$GUI_BUNDLE/Contents/Resources/odysseus.icns" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Set :CFBundleIconFile odysseus"   "$GUI_BUNDLE/Contents/Info.plist" 2>/dev/null || true
+
+ok "GUI bundle ready: $GUI_BUNDLE"
+
 # ─── Step 5: Assemble Odysseus.app ────────────────────────────────────────────
 log "Step 5/7 — Assembling Odysseus.app..."
 rm -rf "$APP"
@@ -163,14 +230,14 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key>                  <string>Odysseus</string>
-  <key>CFBundleDisplayName</key>           <string>Odysseus</string>
+  <key>CFBundleName</key>                  <string>${APP_NAME}</string>
+  <key>CFBundleDisplayName</key>           <string>${APP_NAME}</string>
   <key>CFBundleIdentifier</key>            <string>com.odysseus.app</string>
   <key>CFBundleVersion</key>               <string>${APP_VERSION}</string>
   <key>CFBundleShortVersionString</key>    <string>${APP_VERSION}</string>
   <key>CFBundlePackageType</key>           <string>APPL</string>
   <key>CFBundleExecutable</key>            <string>Odysseus</string>
-  <key>CFBundleIconFile</key>              <string>odysseus</string>
+  <key>CFBundleIconFile</key>              <string>${APP_ICON_BASENAME}</string>
   <key>LSMinimumSystemVersion</key>        <string>12.0</string>
   <key>NSHighResolutionCapable</key>       <true/>
   <key>LSMultipleInstancesProhibited</key> <true/>
@@ -180,16 +247,19 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# Icon — use odysseus_icon.png if available (enhanced version), else fall back to odysseus.jpg
+# Icon — priority: packaging repo assets/ → odysseus docs
 ICON_SRC=""
-[[ -f "$REPO_DIR/docs/odysseus_icon.png" ]] && ICON_SRC="$REPO_DIR/docs/odysseus_icon.png"
-[[ -z "$ICON_SRC" ]] && [[ -f "$REPO_DIR/docs/odysseus.jpg" ]] && ICON_SRC="$REPO_DIR/docs/odysseus.jpg"
+[[ -f "$SCRIPT_DIR/assets/icon.png" ]]                         && ICON_SRC="$SCRIPT_DIR/assets/icon.png"
+[[ -z "$ICON_SRC" && -f "$REPO_DIR/docs/odysseus_icon.png" ]] && ICON_SRC="$REPO_DIR/docs/odysseus_icon.png"
+[[ -z "$ICON_SRC" && -f "$REPO_DIR/docs/odysseus.jpg" ]]      && ICON_SRC="$REPO_DIR/docs/odysseus.jpg"
 
+ICON_FAILED=1
 if [[ -n "$ICON_SRC" ]]; then
   TMPICON="$(mktemp -d)"
   ICONSET="$TMPICON/odysseus.iconset"
   mkdir -p "$ICONSET"
-  sips -s format png "$ICON_SRC" --out "$TMPICON/base.png" >/dev/null 2>&1 || cp "$ICON_SRC" "$TMPICON/base.png"
+  sips -s format png "$ICON_SRC" --out "$TMPICON/base.png" >/dev/null 2>&1 \
+    || cp "$ICON_SRC" "$TMPICON/base.png"
   ICON_FAILED=0
   for size in 16 32 64 128 256 512; do
     sips -z $size $size "$TMPICON/base.png" \
@@ -199,26 +269,32 @@ if [[ -n "$ICON_SRC" ]]; then
       --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null 2>&1 || ICON_FAILED=1
   done
   if [[ $ICON_FAILED -eq 0 ]]; then
-    iconutil -c icns "$ICONSET" -o "$RES/odysseus.icns" >/dev/null 2>&1 \
-      && ok "Icon generated from $ICON_SRC" \
-      || warn "iconutil failed — DMG will have no custom icon"
-  else
-    warn "sips failed generating icon sizes — DMG will have no custom icon"
+    iconutil -c icns "$ICONSET" -o "$RES/${APP_ICON_BASENAME}.icns" >/dev/null 2>&1 \
+      && ok "Icon generated from $ICON_SRC"
+    # Also save to build/ for GUI spec (odysseus_gui.spec reads it from there)
+    cp "$RES/${APP_ICON_BASENAME}.icns" "$BUILD_DIR/odysseus.icns" \
+      || ICON_FAILED=1
   fi
   rm -rf "$TMPICON"
-else
-  warn "No icon source found — DMG will have no custom icon"
 fi
+[[ -f "$RES/${APP_ICON_BASENAME}.icns" ]] \
+  || die "Icon build failed — add assets/icon.png (1024x1024 PNG) to Odysseus-Mac/"
+
+# (bash OdysseusGUI heredoc removed — PyInstaller BUNDLE built in Step 4b below)
 
 # Launcher — bake ports
 sed \
   -e "s|__ODYSSEUS_PORT__|${ODYSSEUS_PORT}|g" \
   -e "s|__SEARXNG_PORT__|${SEARXNG_PORT}|g" \
+  -e "s|__APP_NAME__|${APP_NAME}|g" \
   "$SCRIPT_DIR/launcher.sh" > "$APP/Contents/MacOS/Odysseus"
 chmod +x "$APP/Contents/MacOS/Odysseus"
 
-# Frozen Odysseus app
+# Frozen Odysseus server app
 cp -R "$FROZEN_APP" "$RES/odysseus_app"
+
+# GUI PyInstaller BUNDLE (Dock icon + name come from this bundle)
+cp -R "$GUI_BUNDLE" "$RES/${INNER_GUI_BUNDLE_NAME}"
 
 # SearXNG runtime
 mkdir -p "$RES/searxng_runtime"
@@ -236,17 +312,65 @@ cp "$SCRIPT_DIR/bootstrap.py"  "$RES/bootstrap.py"
 
 ok "Odysseus.app assembled"
 
+# Register with Launch Services so Dock picks up correct name + icon
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister   -f -R -trusted "$APP" 2>/dev/null || true
+
 # ─── Step 6: Bundle sanity checks ─────────────────────────────────────────────
 log "Step 6/7 — Sanity checks..."
 [[ -x "$APP/Contents/MacOS/Odysseus" ]]              || die "Launcher not executable"
 [[ -f "$RES/odysseus_app/odysseus_app" ]]             || die "Frozen binary missing"
 [[ -x "$RES/searxng_runtime/python/bin/python3.11" ]] || die "Standalone Python missing"
 [[ -f "$RES/config/searxng/settings.yml" ]]           || die "SearXNG config missing"
-[[ -f "$RES/bootstrap.py" ]]                          || die "bootstrap.py missing"
-# Verify run.py in bundle has the spawn fix
-grep -q "spawn" "$RES/odysseus_app/_internal/run.py" \
-  || warn "run.py in bundle may be missing spawn fix — check manually"
+[[ -f "$RES/bootstrap.py" ]]                                    || die "bootstrap.py missing"
+INNER_GUI="$RES/${INNER_GUI_BUNDLE_NAME}"
+GUI_EXE="$INNER_GUI/Contents/MacOS/Odysseus"
+[[ -x "$GUI_EXE" ]] || die "Inner GUI binary missing at $GUI_EXE"
+file "$GUI_EXE" | grep -q "Mach-O" || die "Inner GUI is not Mach-O"
+PLIST_NAME="$(/usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" "$INNER_GUI/Contents/Info.plist" 2>/dev/null || echo "")"
+[[ "$PLIST_NAME" == "$APP_NAME" ]] || warn "GUI plist CFBundleDisplayName is '$PLIST_NAME' (expected '$APP_NAME')"
+[[ "$(basename "$INNER_GUI")" != "OdysseusGUI.app" ]] || die "GUI bundle folder still named OdysseusGUI.app"
+# Verify run.py in bundle has the multiprocessing child guard
+grep -q "_is_pyinstaller_child" "$RES/odysseus_app/_internal/run.py" \
+  || warn "run.py in bundle missing multiprocessing child guard — check manually"
 ok "All sanity checks passed"
+
+# ─── Step 6a: Code signing (optional — set CODESIGN_IDENTITY) ─────────────────
+# Without an identity, the app ships unsigned (PyInstaller and
+# python-build-standalone components carry ad-hoc signatures already), and
+# users must right-click → Open on first launch.
+# For distribution: CODESIGN_IDENTITY="Developer ID Application: ..." ./build.sh
+# then notarize the DMG (see README).
+if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
+  log "Step 6a/7 — Code signing as '$CODESIGN_IDENTITY'..."
+  ENTITLEMENTS="$SCRIPT_DIR/assets/entitlements.plist"
+  [[ -f "$ENTITLEMENTS" ]] || die "assets/entitlements.plist missing"
+
+  # Sign every Mach-O inside the bundle (innermost first), then the nested
+  # GUI bundle, then the outer app. Hardened runtime is required for
+  # notarization; the entitlements relax it enough for PyInstaller/CPython.
+  find "$RES" -type f \( -name "*.dylib" -o -name "*.so" -o -perm -111 \) -print0 |
+    while IFS= read -r -d '' f; do
+      file -b "$f" | grep -q "Mach-O" || continue
+      codesign --force --timestamp --options runtime \
+        --entitlements "$ENTITLEMENTS" \
+        --sign "$CODESIGN_IDENTITY" "$f" \
+        || die "codesign failed: $f"
+    done
+
+  codesign --force --timestamp --options runtime \
+    --entitlements "$ENTITLEMENTS" \
+    --sign "$CODESIGN_IDENTITY" "$RES/${INNER_GUI_BUNDLE_NAME}" \
+    || die "codesign failed on nested GUI bundle"
+  codesign --force --timestamp --options runtime \
+    --entitlements "$ENTITLEMENTS" \
+    --sign "$CODESIGN_IDENTITY" "$APP" \
+    || die "codesign failed on Odysseus.app"
+
+  codesign --verify --deep --strict "$APP" || die "Signature verification failed"
+  ok "Code signing complete"
+else
+  warn "CODESIGN_IDENTITY not set — app will be unsigned (right-click → Open required)"
+fi
 
 # ─── Step 7: Package DMG ──────────────────────────────────────────────────────
 log "Step 7/7 — Packaging DMG..."
@@ -254,12 +378,10 @@ DMG_NAME="Odysseus-${APP_VERSION}-macOS-arm64"
 DMG_PATH="$DIST_DIR/${DMG_NAME}.dmg"
 rm -f "$DMG_PATH"
 
-VOLICON_ARG=""
-[[ -f "$RES/odysseus.icns" ]] && VOLICON_ARG="--volicon $RES/odysseus.icns"
-
+# Icon is guaranteed present — build dies in Step 5 if it failed
 create-dmg \
   --volname "Odysseus" \
-  $VOLICON_ARG \
+  --volicon "$RES/${APP_ICON_BASENAME}.icns" \
   --window-pos 200 120 \
   --window-size 660 400 \
   --icon-size 128 \
@@ -268,6 +390,12 @@ create-dmg \
   --app-drop-link 480 170 \
   "$DMG_PATH" \
   "$APP"
+
+if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
+  codesign --force --timestamp --sign "$CODESIGN_IDENTITY" "$DMG_PATH" \
+    || die "codesign failed on DMG"
+  ok "DMG signed — notarize before distributing (see README)"
+fi
 
 ok "DMG ready: $DMG_PATH"
 
